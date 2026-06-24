@@ -20,6 +20,8 @@
     "voice:agent": "tsx voice-agent/index.ts dev",
     "voice:agent:start": "tsx voice-agent/index.ts start",
     "voice:plivo": "tsx voice-agent/setup-plivo-trunk.ts",
+    "voice:vobiz": "tsx voice-agent/setup-vobiz-trunk.ts",
+    "voice:nexshift": "tsx voice-agent/setup-nexshift-trunk.ts",
     "voice:trunk": "tsx voice-agent/setup-plivo-trunk.ts",
     "voice:test": "tsx voice-agent/test-browser-call.ts",
     "voice:call": "tsx voice-agent/test-phone-call.ts",

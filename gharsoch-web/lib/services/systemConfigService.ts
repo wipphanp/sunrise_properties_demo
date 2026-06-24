@@ -74,7 +74,11 @@ function computeIntegrations(mongoOk: boolean): IntegrationStatus[] {
   const whatsappMode = process.env.WHATSAPP_MODE || 'dry_run'
   const twilio: IntegrationStatus = has('TWILIO_ACCOUNT_SID', 'TWILIO_AUTH_TOKEN')
     ? { name: 'Twilio (WhatsApp delivery)', status: 'connected', meta: `Credentials present (not live-validated) · mode: ${whatsappMode}` }
-    : { name: 'Twilio (WhatsApp delivery)', status: 'unconfigured', meta: 'TWILIO_ACCOUNT_SID / AUTH_TOKEN not set' }
+    : (whatsappMode === 'vobiz' || whatsappMode === 'vobiz_production')
+      ? has('VOBIZ_AUTH_ID', 'VOBIZ_AUTH_TOKEN', 'VOBIZ_CHANNEL_ID', 'VOBIZ_WABA_ID')
+        ? { name: 'Vobiz (WhatsApp delivery)', status: 'connected', meta: `Vobiz credentials present · mode: ${whatsappMode}` }
+        : { name: 'Vobiz (WhatsApp delivery)', status: 'unconfigured', meta: 'VOBIZ_AUTH_ID / AUTH_TOKEN / CHANNEL_ID / WABA_ID not set' }
+      : { name: 'Twilio (WhatsApp delivery)', status: 'unconfigured', meta: 'TWILIO_ACCOUNT_SID / AUTH_TOKEN not set' }
 
   const calendar: IntegrationStatus = has('GOOGLE_CALENDAR_CLIENT_ID', 'GOOGLE_CALENDAR_CLIENT_SECRET', 'GOOGLE_CALENDAR_REFRESH_TOKEN')
     ? { name: 'Google Calendar', status: 'connected', meta: 'Appointment sync · create / reschedule / cancel + freebusy guard' }

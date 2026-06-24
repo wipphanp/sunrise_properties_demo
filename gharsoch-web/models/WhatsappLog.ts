@@ -1,6 +1,6 @@
 import { ObjectId } from 'mongodb'
 
-export type WhatsappMode = 'dry_run' | 'twilio_sandbox' | 'twilio_production'
+export type WhatsappMode = 'dry_run' | 'twilio_sandbox' | 'twilio_production' | 'vobiz' | 'vobiz_production'
 export type WhatsappMessageType = 'appointment_confirmation' | 'post_call_followup' | 'reschedule' | 'appointment_cancelled' | 'reengage_followup' | 'callback_ack' | 'manual'
 export type WhatsappDeliveryStatus =
   | 'dry_run'
@@ -8,6 +8,8 @@ export type WhatsappDeliveryStatus =
   | 'sandbox_failed'
   | 'production_sent'
   | 'production_failed'
+  | 'vobiz_sent'
+  | 'vobiz_failed'
   | 'dnc_skipped'
   | 'deduped'
 
@@ -30,6 +32,7 @@ export interface WhatsappLog {
   delivery_status: WhatsappDeliveryStatus
   twilio_sid?: string | null
   twilio_response_summary?: string | null
+  vobiz_message_id?: string | null
   error?: string | null
   is_deleted: boolean
   deleted_at?: Date | null

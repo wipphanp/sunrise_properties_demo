@@ -27,6 +27,7 @@ export interface SendWhatsappResult {
   log_id: string
   delivery_status: WhatsappDeliveryStatus
   twilio_sid?: string
+  vobiz_message_id?: string
   error?: string
   /** True when the send was skipped because an identical message already went out. */
   deduped?: boolean
@@ -46,6 +47,23 @@ export function resolveWhatsappLanguage(value: any): WhatsappLanguage {
   if (l === 'en' || l === 'english') return 'en'
   if (l === 'mr' || l === 'marathi' || l === 'marathi_hinglish') return 'marathi_hinglish'
   return 'hinglish'
+}
+
+/**
+ * Extract template parameters (name, date, time) from a rendered message text.
+ * Falls back to slicing the whole text if parsing fails.
+ */
+function buildTemplateParams(messageText: string): string[] {
+  // Try to extract "Date: ..." and "Time: ..." from the rendered message
+  const dateMatch = messageText.match(/Date:\s*(.+)/i)
+  const timeMatch = messageText.match(/Time:\s*(.+)/i)
+  const nameMatch = messageText.match(/^(?:Hi|Hello|Namaste|Namaskar)\s+([^,\n]+)/i)
+
+  const name = nameMatch?.[1]?.trim() || 'Customer'
+  const date = dateMatch?.[1]?.trim() || 'your scheduled date'
+  const time = timeMatch?.[1]?.trim() || 'your scheduled time'
+
+  return [name, date, time]
 }
 
 export const whatsappService = {
@@ -103,9 +121,92 @@ export const whatsappService = {
     let delivery_status: WhatsappDeliveryStatus = 'dry_run'
     let twilio_sid: string | undefined
     let twilio_response_summary: string | undefined
+    let vobiz_message_id: string | undefined
     let error: string | undefined
 
-    if (mode === 'twilio_sandbox' || mode === 'twilio_production') {
+    if (mode === 'vobiz' || mode === 'vobiz_production') {
+      try {
+        const authId = process.env.VOBIZ_AUTH_ID
+        const authToken = process.env.VOBIZ_AUTH_TOKEN
+        const channelId = process.env.VOBIZ_CHANNEL_ID
+        const wabaId = process.env.VOBIZ_WABA_ID
+
+        if (!authId || !authToken || !channelId || !wabaId) {
+          throw new Error('Vobiz WhatsApp credentials missing in env (VOBIZ_AUTH_ID, VOBIZ_AUTH_TOKEN, VOBIZ_CHANNEL_ID, VOBIZ_WABA_ID)')
+        }
+
+        const toPhone = input.to_phone.startsWith('+') ? input.to_phone : `+${input.to_phone}`
+        const vobizHeaders = {
+          'X-Auth-ID': authId,
+          'X-Auth-Token': authToken,
+          'Content-Type': 'application/json',
+        }
+
+        // First attempt: send as plain text (works if customer messaged within 24h window)
+        let response = await fetch('https://api.vobiz.ai/api/v1/messaging/messages', {
+          method: 'POST',
+          headers: vobizHeaders,
+          body: JSON.stringify({
+            channel_id: channelId,
+            waba_id: wabaId,
+            to: toPhone,
+            type: 'text',
+            text: { body: input.message_text },
+          }),
+        })
+
+        // If text fails due to 24h window, fall back to template message
+        if (!response.ok) {
+          const errBody = await response.text()
+          const needsTemplate = errBody.includes('open conversation required') || response.status === 400
+
+          if (needsTemplate) {
+            const templateName = process.env.VOBIZ_WHATSAPP_TEMPLATE || 'visit_reminder_v1'
+            const templateLang = input.language === 'hi' ? 'hi' : 'en'
+            console.log(`[whatsappService] Text send blocked (24h window). Trying template "${templateName}"…`)
+
+            // Extract name/date/time from the message text for template params
+            const templateParams = buildTemplateParams(input.message_text)
+
+            response = await fetch('https://api.vobiz.ai/api/v1/messaging/messages', {
+              method: 'POST',
+              headers: vobizHeaders,
+              body: JSON.stringify({
+                channel_id: channelId,
+                waba_id: wabaId,
+                to: toPhone,
+                type: 'template',
+                template: {
+                  name: templateName,
+                  language: { code: templateLang },
+                  components: [
+                    {
+                      type: 'body',
+                      parameters: templateParams.map(p => ({ type: 'text', text: p })),
+                    },
+                  ],
+                },
+              }),
+            })
+          }
+        }
+
+        if (response.ok) {
+          const data = await response.json()
+          vobiz_message_id = data.id || data.meta_message_id
+          delivery_status = 'vobiz_sent'
+          console.log('[whatsappService] Vobiz message sent:', vobiz_message_id)
+        } else {
+          const errBody = await response.text()
+          throw new Error(`Vobiz API ${response.status}: ${errBody}`)
+        }
+      } catch (err: any) {
+        error = err.message
+        delivery_status = 'vobiz_failed'
+        console.error('[whatsappService] Vobiz send failed:', err.message)
+      }
+    } else if (mode === 'twilio_sandbox' || mode === 'twilio_production') {
+    } else if (mode === 'twilio_sandbox' || mode === 'twilio_production') {
       try {
         const accountSid = process.env.TWILIO_ACCOUNT_SID
         const authToken = process.env.TWILIO_AUTH_TOKEN
@@ -116,9 +217,6 @@ export const whatsappService = {
 
         const client = twilio(accountSid, authToken)
         
-        // For sandbox, you generally have a specific from number like 'whatsapp:+14155238886'
-        // For production, you use your approved sender number. 
-        // We'll read from env or fallback to standard sandbox format.
         const fromNumber = process.env.TWILIO_WHATSAPP_FROM || 'whatsapp:+14155238886'
         const toNumber = input.to_phone.startsWith('whatsapp:') ? input.to_phone : `whatsapp:${input.to_phone.startsWith('+') ? input.to_phone : '+' + input.to_phone}`
 
@@ -151,6 +249,7 @@ export const whatsappService = {
       delivery_status,
       twilio_sid,
       twilio_response_summary,
+      vobiz_message_id,
       error,
       is_deleted: false,
       created_at: new Date()
@@ -159,10 +258,11 @@ export const whatsappService = {
     const result = await logsCol.insertOne(logEntry)
 
     return {
-      ok: delivery_status === 'dry_run' || delivery_status === 'sandbox_sent' || delivery_status === 'production_sent',
+      ok: delivery_status === 'dry_run' || delivery_status === 'sandbox_sent' || delivery_status === 'production_sent' || delivery_status === 'vobiz_sent',
       log_id: result.insertedId.toString(),
       delivery_status,
       twilio_sid,
+      vobiz_message_id,
       error
     }
   },

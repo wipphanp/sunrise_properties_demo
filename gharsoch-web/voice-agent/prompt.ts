@@ -97,7 +97,7 @@ const CALL_OBJECTIVES: Record<CallType, string> = {
 
 /**
  * Build a calendar reference for the next 14 days so the LLM never guesses day-of-week.
- * Format: "Monday 22 June | Tuesday 23 June | Wednesday 24 June | ..."
+ * Uses a clear tabular format that's easy for the model to reference.
  */
 function buildUpcomingCalendar(): string {
   const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
@@ -114,9 +114,10 @@ function buildUpcomingCalendar(): string {
     const dayName = days[d.getDay()]
     const date = d.getDate()
     const month = months[d.getMonth()]
-    lines.push(`${dayName} ${date} ${month}`)
+    const label = i === 0 ? ' ← TODAY' : i === 1 ? ' ← tomorrow' : ''
+    lines.push(`  ${date} ${month} = ${dayName}${label}`)
   }
-  return lines.join(' | ')
+  return lines.join('\n')
 }
 
 function fill(template: string, vars: Record<string, string> = {}): string {

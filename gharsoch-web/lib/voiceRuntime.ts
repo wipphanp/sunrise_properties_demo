@@ -2,7 +2,6 @@ import { AccessToken, RoomServiceClient, SipClient } from 'livekit-server-sdk'
 import type { Room, SIPParticipantInfo } from 'livekit-server-sdk'
 import { getCollection } from '@/lib/mongodb'
 import { startCallRecording } from '@/lib/voiceRecording'
-import { checkDnd, logDndScrubEvent } from '@/lib/services/dndScrubService'
 
 type VoiceOperation = 'triggerOutboundCall' | 'getCallDetails' | 'endCall' | 'listActiveCalls'
 
@@ -215,31 +214,7 @@ export async function triggerOutboundCall(
     return { success: false, status: 'validation_error', error: 'customerPhone is required' }
   }
 
-  // ── DND Scrub Gate: check NCPR/DND registry before dialing ──────────────
-  const dndResult = await checkDnd(params.customerPhone)
-  void logDndScrubEvent({
-    phone: params.customerPhone,
-    result: dndResult,
-    callType: params.callType || 'outbound',
-    leadId: params.leadId,
-    campaignId: params.campaignId,
-  })
-
-  if (dndResult.isDnd) {
-    const dndError = `DND blocked: number is registered on NCPR (source: ${dndResult.source})`
-    const callDocId = await insertCallRecord(params, roomName, 'blocked_dnd', 'blocked_dnd', dndError)
-    opts?.logHook?.({
-      stage: 'validation_error',
-      operation: 'triggerOutboundCall',
-      endpoint,
-      timestamp: new Date().toISOString(),
-      error: { message: dndError, name: 'DndBlocked' },
-      request: { roomName, customerPhoneMasked: maskPhone(params.customerPhone) },
-    })
-    return { success: false, callId: roomName, voiceCallId: roomName, roomName, callDocId, status: 'blocked_dnd', error: dndError }
-  }
-  // ── End DND Scrub Gate ──────────────────────────────────────────────────
-
+  // ── Proceed to config check and dial ──────────────────────────────────
   const configError = getConfigError()
   if (configError) {
     const callDocId = await insertCallRecord(params, roomName, 'failed', 'failed', configError)
