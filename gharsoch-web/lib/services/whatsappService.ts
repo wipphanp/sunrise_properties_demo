@@ -50,20 +50,22 @@ export function resolveWhatsappLanguage(value: any): WhatsappLanguage {
 }
 
 /**
- * Extract template parameters (name, date, time) from a rendered message text.
- * Falls back to slicing the whole text if parsing fails.
+ * Extract template parameters (name, date, time, venue) from a rendered message text.
+ * Falls back to sensible defaults if parsing fails.
  */
 function buildTemplateParams(messageText: string): string[] {
-  // Try to extract "Date: ..." and "Time: ..." from the rendered message
+  // Try to extract "Date: ...", "Time: ...", "Venue: ..." from the rendered message
   const dateMatch = messageText.match(/Date:\s*(.+)/i)
   const timeMatch = messageText.match(/Time:\s*(.+)/i)
+  const venueMatch = messageText.match(/Venue:\s*(.+)/i)
   const nameMatch = messageText.match(/^(?:Hi|Hello|Namaste|Namaskar)\s+([^,\n]+)/i)
 
   const name = nameMatch?.[1]?.trim() || 'Customer'
   const date = dateMatch?.[1]?.trim() || 'your scheduled date'
   const time = timeMatch?.[1]?.trim() || 'your scheduled time'
+  const venue = venueMatch?.[1]?.trim() || process.env.VOICE_OFFICE_ADDRESS || 'our office'
 
-  return [name, date, time]
+  return [name, date, time, venue]
 }
 
 export const whatsappService = {
@@ -205,7 +207,6 @@ export const whatsappService = {
         delivery_status = 'vobiz_failed'
         console.error('[whatsappService] Vobiz send failed:', err.message)
       }
-    } else if (mode === 'twilio_sandbox' || mode === 'twilio_production') {
     } else if (mode === 'twilio_sandbox' || mode === 'twilio_production') {
       try {
         const accountSid = process.env.TWILIO_ACCOUNT_SID
