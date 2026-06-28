@@ -11,6 +11,7 @@
  */
 import 'dotenv/config'
 import { fileURLToPath } from 'node:url'
+import { ObjectId } from 'mongodb'
 import {
   type JobContext,
   type JobProcess,
@@ -46,6 +47,8 @@ import {
 import { appendTranscript, finalizeCall, getCustomerMemory, markCallActive, saveTranscriptToFile } from './callLog'
 import { INBOUND_ROOM_PREFIX, prepareInboundCall } from './inbound'
 import { CallRecorder } from './recorder'
+// Pre-import MongoDB at module load time — avoids dynamic import() overhead on first tool call
+import { ensureDbConnected } from '@/lib/mongodb'
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
@@ -105,15 +108,11 @@ export default defineAgent({
     // slow to first-connect from a home ISP; without this, the first in-call tool
     // (book_appointment / check_availability / save_conversation_summary) hits a cold
     // connection and times out mid-call. Fire-and-forget — never blocks the greeting.
-    void (async () => {
-      try {
-        const { ensureDbConnected } = await import('@/lib/mongodb')
-        const ok = await ensureDbConnected()
-        console.log(`[voice-agent] DB warm-up ${ok ? 'ready' : 'FAILED (tools may time out — check Atlas Network Access)'}`)
-      } catch (err) {
-        console.warn('[voice-agent] DB warm-up threw:', (err as Error).message)
-      }
-    })()
+    // Using top-level import (not dynamic) to avoid module resolution overhead.
+    void ensureDbConnected().then(
+      (ok) => console.log(`[voice-agent] DB warm-up ${ok ? 'ready' : 'FAILED (tools may time out — check Atlas Network Access)'}`),
+      (err) => console.warn('[voice-agent] DB warm-up threw:', (err as Error).message)
+    )
 
     const roomName = ctx.room.name || ''
     if (!MANAGED_ROOM_PREFIXES.some((p) => roomName.startsWith(p))) {
@@ -153,23 +152,22 @@ export default defineAgent({
     console.log(`[voice-agent] joining ${roomName} | ${customerName} (${customerPhone}) | type=${callType} lang=${preferredLanguage}`)
 
     // ── Prompt: scenario objective + real customer memory from call history ──
-    // Two memory layers: recent call summaries (by phone) + cross-agent notes
-    // (agent_conversations) so call N sounds like a continuation of call N-1
-    // even when a different agent owned the previous dial.
-    let customerMemory = await getCustomerMemory(customerPhone)
-    if (metadata.lead_id) {
-      try {
-        const { getLeadConversationContext } = await import('@/lib/orchestrator/memory')
-        const teamNotes = await getLeadConversationContext(String(metadata.lead_id))
-        if (teamNotes) {
-          customerMemory = customerMemory
-            ? `${customerMemory}\nTeam notes:\n${teamNotes}`
-            : `Team notes:\n${teamNotes}`
-        }
-      } catch (err) {
-        console.warn('[voice-agent] team-notes fetch failed:', (err as Error).message)
-      }
-    }
+    // Parallel fetch: customer memory (by phone) + cross-agent team notes (by lead_id)
+    // Running these concurrently saves one Atlas RTT (~200-500ms) before the greeting.
+    const [customerMemoryBase, teamNotes] = await Promise.all([
+      getCustomerMemory(customerPhone),
+      metadata.lead_id
+        ? import('@/lib/orchestrator/memory')
+            .then(({ getLeadConversationContext }) => getLeadConversationContext(String(metadata.lead_id)))
+            .catch((err) => { console.warn('[voice-agent] team-notes fetch failed:', (err as Error).message); return null })
+        : Promise.resolve(null),
+    ])
+
+    const customerMemory = teamNotes
+      ? customerMemoryBase
+        ? `${customerMemoryBase}\nTeam notes:\n${teamNotes}`
+        : `Team notes:\n${teamNotes}`
+      : customerMemoryBase
     const brokerName = metadata.broker_name || process.env.VOICE_BROKER_NAME || 'GharSoch Advisor'
     const agencyName = metadata.agency_name || process.env.WHATSAPP_BRAND_NAME || 'GharSoch'
     const systemPrompt = buildSystemPrompt({
@@ -202,8 +200,8 @@ export default defineAgent({
 
     const llmInstance =
       String(process.env.USE_SARVAM_LLM).toLowerCase() === 'true'
-        ? new openai.LLM({ model: 'sarvam-30b', baseURL: 'https://api.sarvam.ai/v1', apiKey: process.env.SARVAM_API_KEY, temperature: 0.8 })
-        : new openai.LLM({ model: 'gpt-4o-mini', temperature: 0.8 })
+        ? new openai.LLM({ model: 'sarvam-30b', baseURL: 'https://api.sarvam.ai/v1', apiKey: process.env.SARVAM_API_KEY, temperature: 0.6 })
+        : new openai.LLM({ model: 'gpt-4o-mini', temperature: 0.6 })
 
     // ── Teardown (idempotent) ─────────────────────────────────────────────
     let disconnecting = false
@@ -257,12 +255,17 @@ export default defineAgent({
       llm: llmInstance,
     })
 
+    // ── Shutdown: finalize the call record ────────────────────────────────
     const session = new voice.AgentSession({
-      // Conversation tuning — parity with the Python worker (JS SDK uses milliseconds)
+      // Conversation tuning — optimized for low-latency Indian language calls
       userAwayTimeout: USER_AWAY_TIMEOUT_SECONDS,
       turnHandling: {
-        endpointing: { minDelay: 250, maxDelay: 2000 },
-        interruption: { enabled: true, minDuration: 400, minWords: 2 },
+        // Aggressive endpointing: 200ms min (prevent cut-off), 1000ms max (fast response).
+        // Indian conversational pace has shorter inter-word pauses than Western English.
+        endpointing: { minDelay: 200, maxDelay: 1000 },
+        // Interruption: 350ms duration + 2 words to prevent "hmm"/"haan" from cutting off
+        interruption: { enabled: true, minDuration: 350, minWords: 2 },
+        // Preemptive generation: start LLM inference before VAD finalizes end-of-turn
         preemptiveGeneration: { enabled: true },
       },
     })
@@ -511,6 +514,53 @@ export default defineAgent({
           console.log('[voice-agent] post-call reconcile:', JSON.stringify(result))
         } catch (err) {
           console.error('[voice-agent] post-call reconcile failed:', (err as Error).message)
+        }
+
+        // ── Post-Call WhatsApp: send appointment confirmation immediately after ──
+        // This is the guaranteed send path. If appointmentService already sent it
+        // mid-call, the idempotency key prevents a duplicate. If the mid-call send
+        // failed (24h window, timeout), this ensures the customer still gets it.
+        try {
+          const { getCollection } = await import('@/lib/mongodb')
+          const calls = await getCollection('calls')
+          const call = await calls.findOne({ $or: [{ voice_call_id: roomName }, { room_name: roomName }] })
+
+          if (call?.appointment_id && call?.lead_id) {
+            const leads = await getCollection('leads')
+            const lead = await leads.findOne({ _id: new ObjectId(String(call.lead_id)) })
+
+            if (lead?.phone) {
+              const { whatsappService, resolveWhatsappLanguage } = await import('@/lib/services/whatsappService')
+              const appointments = await getCollection('appointments')
+              const appointment = await appointments.findOne({ _id: new ObjectId(String(call.appointment_id)) })
+
+              if (appointment) {
+                const lang = resolveWhatsappLanguage(lead.preferred_language)
+                const users = await getCollection('users')
+                const broker = await users.findOne({ _id: new ObjectId(String(call.broker_id || lead.broker_id)) }) || { name: 'Your Agent' }
+                const messageText = whatsappService.renderAppointmentConfirmation(
+                  lead as any,
+                  { ...appointment, _id: String(appointment._id) } as any,
+                  { ...broker, _id: String(broker._id || '') } as any,
+                  lang
+                )
+                const sendResult = await whatsappService.sendWhatsapp({
+                  lead_id: String(lead._id),
+                  broker_id: String(call.broker_id || lead.broker_id || ''),
+                  appointment_id: String(appointment._id),
+                  voice_call_id: roomName,
+                  message_type: 'appointment_confirmation',
+                  message_text: messageText,
+                  language: lang,
+                  to_phone: lead.phone,
+                  idempotency_key: `post_call_appt:${appointment._id}:${roomName}`,
+                })
+                console.log(`[voice-agent] post-call WhatsApp: ${sendResult.ok ? 'sent' : 'failed'} (${sendResult.delivery_status})`)
+              }
+            }
+          }
+        } catch (err) {
+          console.error('[voice-agent] post-call WhatsApp failed (non-fatal):', (err as Error).message)
         }
       }
       console.log(`[voice-agent] call ended for ${customerPhone} — ${durationSeconds.toFixed(1)}s`)

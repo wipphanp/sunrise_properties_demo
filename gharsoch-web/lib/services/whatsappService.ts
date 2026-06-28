@@ -50,11 +50,10 @@ export function resolveWhatsappLanguage(value: any): WhatsappLanguage {
 }
 
 /**
- * Extract template parameters (name, date, time, venue) from a rendered message text.
- * Falls back to sensible defaults if parsing fails.
+ * Extract template parameters from a rendered message text.
+ * Supports multiple template formats based on the message_type.
  */
-function buildTemplateParams(messageText: string): string[] {
-  // Try to extract "Date: ...", "Time: ...", "Venue: ..." from the rendered message
+function buildTemplateParams(messageText: string, messageType?: string): { templateName: string; params: string[] } {
   const dateMatch = messageText.match(/Date:\s*(.+)/i)
   const timeMatch = messageText.match(/Time:\s*(.+)/i)
   const venueMatch = messageText.match(/Venue:\s*(.+)/i)
@@ -64,8 +63,22 @@ function buildTemplateParams(messageText: string): string[] {
   const date = dateMatch?.[1]?.trim() || 'your scheduled date'
   const time = timeMatch?.[1]?.trim() || 'your scheduled time'
   const venue = venueMatch?.[1]?.trim() || process.env.VOICE_OFFICE_ADDRESS || 'our office'
+  const brokerName = process.env.VOICE_BROKER_NAME || 'Your Agent'
 
-  return [name, date, time, venue]
+  // Match template to message type
+  if (messageType === 'reschedule') {
+    return { templateName: 'appointment_rescheduled', params: [name, date, time] }
+  }
+  if (messageType === 'post_call_followup') {
+    // Extract summary from the message body (everything between greeting and sign-off)
+    const summaryMatch = messageText.match(/(?:speaking with you\.|बात करके अच्छा लगा\.)\s*([\s\S]*?)(?:\n\n(?:Feel free|Agar|Reply))/i)
+    const summary = summaryMatch?.[1]?.trim() || messageText.slice(0, 200)
+    const phone = process.env.VOICE_BROKER_PHONE || ''
+    return { templateName: 'call_followup_confirmation', params: [name, summary, phone] }
+  }
+
+  // Default: appointment confirmation (5 params)
+  return { templateName: 'appointment_confirmed_sunrise', params: [name, date, time, venue, brokerName] }
 }
 
 export const whatsappService = {
@@ -144,7 +157,16 @@ export const whatsappService = {
           'Content-Type': 'application/json',
         }
 
-        // First attempt: send as plain text (works if customer messaged within 24h window)
+        // TEMPLATE-FIRST: business-initiated messages (appointment confirmations,
+        // reschedules, follow-ups) must use an approved template — plain text only
+        // works inside the 24h customer-initiated window. Templates deliver reliably
+        // in BOTH cases, so we always send the template for these message types.
+        const { templateName, params: templateParams } = buildTemplateParams(input.message_text, input.message_type)
+        // Approved templates exist only in English ('en'). Always use 'en' to guarantee
+        // delivery — the rendered params themselves carry the localized content.
+        const templateLang = 'en'
+        console.log(`[whatsappService] Sending template "${templateName}" (${templateParams.length} params) to ${toPhone}`)
+
         let response = await fetch('https://api.vobiz.ai/api/v1/messaging/messages', {
           method: 'POST',
           headers: vobizHeaders,
@@ -152,45 +174,36 @@ export const whatsappService = {
             channel_id: channelId,
             waba_id: wabaId,
             to: toPhone,
-            type: 'text',
-            text: { body: input.message_text },
+            type: 'template',
+            template: {
+              name: templateName,
+              language: { code: templateLang },
+              components: [
+                {
+                  type: 'body',
+                  parameters: templateParams.map(p => ({ type: 'text', text: p })),
+                },
+              ],
+            },
           }),
         })
 
-        // If text fails due to 24h window, fall back to template message
+        // Fallback: if the template send fails (e.g. template not approved yet),
+        // try plain text — works if the customer messaged us within the last 24h.
         if (!response.ok) {
           const errBody = await response.text()
-          const needsTemplate = errBody.includes('open conversation required') || response.status === 400
-
-          if (needsTemplate) {
-            const templateName = process.env.VOBIZ_WHATSAPP_TEMPLATE || 'visit_reminder_v1'
-            const templateLang = input.language === 'hi' ? 'hi' : 'en'
-            console.log(`[whatsappService] Text send blocked (24h window). Trying template "${templateName}"…`)
-
-            // Extract name/date/time from the message text for template params
-            const templateParams = buildTemplateParams(input.message_text)
-
-            response = await fetch('https://api.vobiz.ai/api/v1/messaging/messages', {
-              method: 'POST',
-              headers: vobizHeaders,
-              body: JSON.stringify({
-                channel_id: channelId,
-                waba_id: wabaId,
-                to: toPhone,
-                type: 'template',
-                template: {
-                  name: templateName,
-                  language: { code: templateLang },
-                  components: [
-                    {
-                      type: 'body',
-                      parameters: templateParams.map(p => ({ type: 'text', text: p })),
-                    },
-                  ],
-                },
-              }),
-            })
-          }
+          console.warn(`[whatsappService] Template send failed (${response.status}): ${errBody}. Falling back to plain text…`)
+          response = await fetch('https://api.vobiz.ai/api/v1/messaging/messages', {
+            method: 'POST',
+            headers: vobizHeaders,
+            body: JSON.stringify({
+              channel_id: channelId,
+              waba_id: wabaId,
+              to: toPhone,
+              type: 'text',
+              text: { body: input.message_text },
+            }),
+          })
         }
 
         if (response.ok) {

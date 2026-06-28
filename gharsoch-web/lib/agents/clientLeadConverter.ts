@@ -112,6 +112,29 @@ export async function runClientLeadConverter(clientId: string): Promise<{ runId:
       await ctx.db.updateOne('clients', { _id: client._id }, { $set: { conversion_status: 'converted', lead_id: leadId, lead_score: parsed.score, updated_at: new Date() } })
       await ctx.act('lead_created', 'Lead qualified and created', { parameters: { lead_id: leadId.toString(), client_id: clientId, score: parsed.score } })
 
+      // ── WhatsApp notification: send confirmation to the converted customer ──
+      if (client.phone) {
+        try {
+          const { whatsappService, resolveWhatsappLanguage } = await import('@/lib/services/whatsappService')
+          const lang = resolveWhatsappLanguage(client.preferred_language)
+          const brokerName = process.env.VOICE_BROKER_NAME || 'Your Advisor'
+          const brokerPhone = process.env.VOICE_BROKER_PHONE || ''
+          const messageText = `Hi ${client.name},\n\nThank you for your interest! We've matched you with our property advisor ${brokerName} who will help you find the right property.\n\nYou'll receive a call shortly to discuss your requirements.\n\nIf you have questions, reply here or call us at ${brokerPhone}.\n\nThanks,\nGharSoch Team`
+          await whatsappService.sendWhatsapp({
+            lead_id: leadId.toString(),
+            broker_id: String(client.broker_id || ''),
+            message_type: 'post_call_followup',
+            message_text: messageText,
+            language: lang,
+            to_phone: client.phone,
+            idempotency_key: `conversion_confirmed:${clientId}:${leadId}`,
+          })
+          console.log(`[clientLeadConverter] WhatsApp conversion confirmation sent to ${client.name}`)
+        } catch (err) {
+          console.error('[clientLeadConverter] WhatsApp send failed (non-fatal):', (err as Error).message)
+        }
+      }
+
       console.log(`[clientLeadConverter] Converted client ${client._id} → lead ${leadId}`)
       console.log(`[clientLeadConverter] Score: ${parsed.score}, has_visit_history: ${!!client.last_visit_type}`)
       

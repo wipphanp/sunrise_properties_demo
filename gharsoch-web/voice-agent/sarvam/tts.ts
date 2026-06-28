@@ -44,7 +44,7 @@ export class SarvamTTS extends tts.TTS {
       model: opts?.model ?? 'bulbul:v3',
       targetLanguageCode: opts?.targetLanguageCode ?? 'hi-IN',
       speaker: opts?.speaker ?? process.env.SARVAM_TTS_SPEAKER ?? 'ritu',
-      pace: opts?.pace ?? 1.1,
+      pace: opts?.pace ?? 1.15,
       sampleRate,
       enablePreprocessing: opts?.enablePreprocessing ?? true,
     }
@@ -168,8 +168,9 @@ export class SarvamChunkedStream extends tts.ChunkedStream {
     // Sarvam's streaming endpoint sends all audio then sometimes leaves the HTTP
     // connection idle instead of closing it — which would stall the agent until
     // the framework's 10s read-idle timeout. Once audio has started arriving,
-    // treat ~1.8s of silence as end-of-audio and close cleanly.
-    const IDLE_MS = 1800
+    // treat ~1.2s of silence as end-of-audio and close cleanly.
+    // (Reduced from 1.8s to minimize noise gaps between sentences.)
+    const IDLE_MS = 1200
 
     while (true) {
       const readPromise = reader.read()
