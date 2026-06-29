@@ -105,7 +105,7 @@ function buildDateTimeVariables() {
 
 function buildRoomMetadata(params: TriggerVoiceCallParams, roomName: string, callDocId?: string) {
   const cleanName = params.customerName ? stripHonorifics(params.customerName) : 'Customer'
-  return {
+  const metadata = {
     room_name: roomName,
     voice_call_id: roomName,
     call_doc_id: callDocId || '',
@@ -121,6 +121,11 @@ function buildRoomMetadata(params: TriggerVoiceCallParams, roomName: string, cal
     ...buildDateTimeVariables(),
     ...(params.metadata || {}),
   }
+  
+  // Debug logging for voice settings
+  console.log('[voiceRuntime] buildRoomMetadata - use_custom_voice:', metadata.use_custom_voice, 'custom_voice_id:', metadata.custom_voice_id)
+  
+  return metadata
 }
 
 function getConfigError() {
@@ -427,7 +432,13 @@ export async function triggerCampaignCall(lead: {
   bhk?: string
   price_range?: string
   builder?: string
-}, opts?: { logHook?: VoiceLogHook }): Promise<VoiceCallResponse> {
+}, opts?: { logHook?: VoiceLogHook }, voiceSettings?: {
+  use_custom_voice?: boolean
+  custom_voice_id?: string
+}): Promise<VoiceCallResponse> {
+  // Debug logging
+  console.log('[voiceRuntime] triggerCampaignCall voice settings:', voiceSettings)
+  
   return triggerOutboundCall({
     customerPhone: lead.phone,
     customerName: lead.name,
@@ -452,6 +463,11 @@ export async function triggerCampaignCall(lead: {
       property_bhk: matchedProperty?.bhk || '',
       property_price: matchedProperty?.price_range || '',
       property_builder: matchedProperty?.builder || '',
+      // Add voice settings to metadata
+      ...(voiceSettings?.use_custom_voice && {
+        use_custom_voice: true,
+        custom_voice_id: voiceSettings.custom_voice_id
+      })
     },
   }, opts)
 }

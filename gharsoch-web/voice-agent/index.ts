@@ -151,6 +151,9 @@ export default defineAgent({
 
     console.log(`[voice-agent] joining ${roomName} | ${customerName} (${customerPhone}) | type=${callType} lang=${preferredLanguage}`)
 
+    // Debug log raw metadata to see what we receive
+    console.log('[voice-agent] RAW METADATA:', JSON.stringify(metadata, null, 2))
+
     // ── Prompt: scenario objective + real customer memory from call history ──
     // Parallel fetch: customer memory (by phone) + cross-agent team notes (by lead_id)
     // Running these concurrently saves one Atlas RTT (~200-500ms) before the greeting.
@@ -190,18 +193,53 @@ export default defineAgent({
     })
 
     // ── Voice pipeline ────────────────────────────────────────────────────
-    const sarvamStt = new SarvamSTT({ languageCode: preferredLanguage === 'unknown' ? 'unknown' : preferredLanguage })
-    const sarvamTts = new SarvamTTS({ targetLanguageCode: preferredLanguage })
-    await sarvamTts.prewarm()
+    // Check if custom Fish Audio voice is requested
+    const useCustomVoice = Boolean(metadata.use_custom_voice)
+    const customVoiceId = String(metadata.custom_voice_id || '').trim()
+    const useFishAudio = useCustomVoice && customVoiceId && process.env.FISH_API_KEY
 
-    const vad = (ctx.proc.userData.vad as silero.VAD | undefined) ?? (await silero.VAD.load())
+    console.log(`[voice-agent] TTS: ${useFishAudio ? `Fish Audio (${customVoiceId})` : 'Sarvam AI'} | metadata.use_custom_voice=${metadata.use_custom_voice}, customVoiceId=${customVoiceId}`)
+
+    // Parallel initialization for faster startup
+    const [sarvamStt, ttsSetup, vad, llmInstance] = await Promise.all([
+      // STT: Always use Sarvam for Hindi/Marathi/English support
+      (async () => new SarvamSTT({ languageCode: preferredLanguage === 'unknown' ? 'unknown' : preferredLanguage }))(),
+      
+      // TTS: Choose between Fish Audio (custom voice) and Sarvam AI (default)
+      (async () => {
+        if (useFishAudio) {
+          const { FishTTS } = await import('./fish-audio/tts')
+          const fishTts = new FishTTS({
+            referenceId: customVoiceId,
+            model: process.env.FISH_TTS_MODEL || 's2-pro',
+            format: 'pcm',
+            sampleRate: 24000,
+            latency: 'balanced',
+            prosody: { speed: 1.1, volume: 0 },
+          })
+          await fishTts.prewarm()
+          return { tts: fishTts, adapter: new agentsTts.StreamAdapter(fishTts, new tokenize.basic.SentenceTokenizer()) }
+        } else {
+          const sarvamTts = new SarvamTTS({ targetLanguageCode: preferredLanguage })
+          await sarvamTts.prewarm()
+          return { tts: sarvamTts, adapter: new agentsTts.StreamAdapter(sarvamTts, new tokenize.basic.SentenceTokenizer()) }
+        }
+      })(),
+      
+      // VAD: Use prewarmed from context or load fresh
+      (async () => (ctx.proc.userData.vad as silero.VAD | undefined) ?? (await silero.VAD.load()))(),
+      
+      // LLM: Initialize model
+      (async () => 
+        String(process.env.USE_SARVAM_LLM).toLowerCase() === 'true'
+          ? new openai.LLM({ model: 'sarvam-30b', baseURL: 'https://api.sarvam.ai/v1', apiKey: process.env.SARVAM_API_KEY, temperature: 0.6 })
+          : new openai.LLM({ model: 'gpt-4o-mini', temperature: 0.6 })
+      )(),
+    ])
+
+    const ttsInstance = ttsSetup.tts
+    const ttsAdapter = ttsSetup.adapter
     const sttAdapter = new agentsStt.StreamAdapter(sarvamStt, vad)
-    const ttsAdapter = new agentsTts.StreamAdapter(sarvamTts, new tokenize.basic.SentenceTokenizer())
-
-    const llmInstance =
-      String(process.env.USE_SARVAM_LLM).toLowerCase() === 'true'
-        ? new openai.LLM({ model: 'sarvam-30b', baseURL: 'https://api.sarvam.ai/v1', apiKey: process.env.SARVAM_API_KEY, temperature: 0.6 })
-        : new openai.LLM({ model: 'gpt-4o-mini', temperature: 0.6 })
 
     // ── Teardown (idempotent) ─────────────────────────────────────────────
     let disconnecting = false
@@ -242,7 +280,7 @@ export default defineAgent({
       customerName,
       customerPhone,
       stt: sarvamStt,
-      tts: sarvamTts,
+      tts: ttsInstance,
       hangup,
     }
 
@@ -285,19 +323,26 @@ export default defineAgent({
       const timeoutMs = isWebrtc ? 240_000 : 60_000
       console.log(`[voice-agent] ${label} — waiting for remote to join ${roomName}…`)
       const waitStart = Date.now()
+      
+      // Optimized polling: check more frequently initially, then back off
+      const checkInterval = isWebrtc ? 200 : 500 // webrtc users click immediately, check faster
+      
       while ((ctx.room.remoteParticipants?.size ?? 0) === 0 && Date.now() - waitStart < timeoutMs) {
         if (disconnecting) return
-        await sleep(500)
+        await sleep(checkInterval)
       }
       if ((ctx.room.remoteParticipants?.size ?? 0) === 0) {
         console.log(`[voice-agent] no one joined ${roomName} within ${Math.round(timeoutMs / 1000)}s — closing`)
         hangup(0)
         return
       }
-      console.log('[voice-agent] remote joined — starting session')
+      
+      const joinTime = Date.now() - waitStart
+      console.log(`[voice-agent] remote joined in ${joinTime}ms — starting session`)
+      
       // Brief settle so the audio bridge (SIP) / track (webrtc) is up before we greet.
-      // The AgentSession auto-subscribes to the participant's audio, so no track poll needed.
-      await sleep(800)
+      // Reduced from 800ms to 300ms for faster start
+      await sleep(isWebrtc ? 300 : 500)
     }
 
     await session.start({ agent, room: ctx.room })
@@ -415,7 +460,8 @@ export default defineAgent({
       if (ev?.newState !== 'away' || disconnecting) return
       silencePrompts += 1
       if (silencePrompts <= 2) {
-        const lang = sarvamTts.currentLanguage
+        // Get current language from the TTS instance
+        const lang = (ttsInstance as any).currentLanguage || preferredLanguage || DEFAULT_LANGUAGE
         session.generateReply({ instructions: SILENCE_PROMPTS[lang] || SILENCE_PROMPTS[DEFAULT_LANGUAGE]! })
         console.log(`[voice-agent] silence prompt ${silencePrompts}/2 (${lang})`)
       } else {

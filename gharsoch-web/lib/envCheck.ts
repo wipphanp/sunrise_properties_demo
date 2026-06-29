@@ -40,11 +40,30 @@ const REQUIRED_ENV_VARS = [
   'NEXTAUTH_URL',
 ] as const
 
+// Optional voice TTS providers (at least one required for voice calls)
+const OPTIONAL_TTS_PROVIDERS = {
+  SARVAM_API_KEY: 'Sarvam AI TTS',
+  FISH_API_KEY: 'Fish Audio TTS',
+} as const
+
 export function checkEnv(): EnvCheckResult {
   const missing = REQUIRED_ENV_VARS.filter((key) => {
     const value = process.env[key]
     return !value || value.trim().length === 0
   })
+
+  // Check TTS providers (at least one should be configured for voice features)
+  const ttsProviders = Object.keys(OPTIONAL_TTS_PROVIDERS).filter((key) => {
+    const value = process.env[key]
+    return value && value.trim().length > 0
+  })
+
+  if (ttsProviders.length === 0) {
+    console.warn(
+      '[ENV] No TTS provider configured. Voice features require either SARVAM_API_KEY or FISH_API_KEY. ' +
+      'Voice calls will fail without one of these.'
+    )
+  }
 
   return { ok: missing.length === 0, missing: [...missing] }
 }

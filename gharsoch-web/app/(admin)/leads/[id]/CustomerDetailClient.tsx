@@ -80,14 +80,18 @@ export function CustomerDetailClient({
     return () => clearInterval(interval)
   }, [lead._id, activeCallId])
 
-  const handleManualCall = async () => {
+  const handleManualCall = async (voiceSettings?: { useCustomVoice: boolean; customVoiceId?: string }) => {
     try {
       const res = await fetch('/api/calls/manual-trigger', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ 
           lead_id: lead._id,
-          source: 'manual_broker_override'
+          source: 'manual_broker_override',
+          ...(voiceSettings?.useCustomVoice && {
+            use_custom_voice: true,
+            custom_voice_id: voiceSettings.customVoiceId
+          })
         })
       })
       const data = await res.json()
@@ -245,9 +249,9 @@ export function CustomerDetailClient({
         open={showOverrideDialog}
         lead={lead}
         onCancel={() => setShowOverrideDialog(false)}
-        onConfirm={async () => {
+        onConfirm={async (voiceSettings) => {
           setShowOverrideDialog(false)
-          await handleManualCall()
+          await handleManualCall(voiceSettings)
         }}
       />
     </div>

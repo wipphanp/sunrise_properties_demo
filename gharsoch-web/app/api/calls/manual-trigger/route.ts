@@ -16,7 +16,10 @@ export async function POST(request: NextRequest) {
       throw e
     }
     
-    const { lead_id, source } = await request.json()
+    const { lead_id, source, use_custom_voice, custom_voice_id } = await request.json()
+    
+    // Debug logging
+    console.log('[API/manual-trigger] Received voice settings:', { use_custom_voice, custom_voice_id })
     
     if (!lead_id) {
       return NextResponse.json({ ok: false, error: 'lead_id required' }, { status: 400 })
@@ -53,6 +56,9 @@ export async function POST(request: NextRequest) {
     }, {
       campaign_name: 'Manual Override',
       script_template: 'Agent manually triggered call'
+    }, undefined, undefined, undefined, {
+      use_custom_voice,
+      custom_voice_id
     })
     
     if (!result.success) {
